@@ -1,0 +1,25 @@
+# python312 (Ubuntu 22.04) is the longest-supported App Engine Standard
+# runtime compatible with Django 4.2 (EOS 2028-10-02).
+runtime: python312
+
+vpc_access_connector:
+  name: "projects/YOUR_PROJECT_ID/locations/us-central1/connectors/YOUR_VPC_CONNECTOR"
+
+env_variables:
+  APPENGINE_URL: https://YOUR_APP_URL/
+  DJANGO_DEBUG: True
+  TEAMTEMP_SECRET_KEY: __TEAMTEMP_SECRET_KEY__
+  XMASHAPEKEY: __XMASHAPEKEY__
+  DJANGO_SETTINGS_MODULE: teamtemp.settings
+  DATABASE_URL: __DATABASE_URL__
+  STATIC_BASE_DIR: /var/www/teamtemp
+  MEDIA_BASE_DIR: /tmp
+  TEAM_TEMP_CRON_PIN: __TEAM_TEMP_CRON_PIN__
+
+entrypoint: gunicorn -b :$PORT teamtemp.wsgi --workers 1 --log-level=DEBUG --timeout=90
+
+handlers:
+  - url: /static
+    static_dir: teamtemp/static/
+  - url: /.*
+    script: auto

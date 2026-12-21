@@ -1,3 +1,4 @@
+from __future__ import absolute_import
 from teamtemp import utils
 
 def get_or_create_userid(request):

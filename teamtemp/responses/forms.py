@@ -1,10 +1,12 @@
+from __future__ import absolute_import
 from django import forms
-from django.forms.util import ErrorList
+from django.forms.utils import ErrorList
 from teamtemp.responses.models import TemperatureResponse, TeamTemperature, Teams
 from django.utils.safestring import mark_safe
 from django.utils.html import escape
 import re
 import pytz
+import six
 
 class ErrorBox(ErrorList):
     def __unicode__(self):
@@ -27,7 +29,7 @@ class CreateSurveyForm(forms.Form):
 
     def clean_dept_names(self):
         dept_names = self.cleaned_data['dept_names']
-        matches = re.findall(r'[^A-Za-z0-9\'-,]', dept_names)
+        matches = re.findall(r'[^A-Za-z0-9-_,]', dept_names)
         if matches:
             error = '"{dept_names}" contains invalid characters '\
                     '{matches}'.format(dept_names=escape(dept_names), matches=list({str(x) for x in matches}))
@@ -36,7 +38,7 @@ class CreateSurveyForm(forms.Form):
 
     def clean_region_names(self):
         region_names = self.cleaned_data['region_names']
-        matches = re.findall(r'[^A-Za-z0-9\'-,]', region_names)
+        matches = re.findall(r'[^A-Za-z0-9-_,]', region_names)
         if matches:
             error = '"{region_names}" contains invalid characters '\
                     '{matches}'.format(regions_names=escape(region_names), matches=list({str(x) for x in matches}))
@@ -45,7 +47,7 @@ class CreateSurveyForm(forms.Form):
 
     def clean_site_names(self):
         site_names = self.cleaned_data['site_names']
-        matches = re.findall(r'[^A-Za-z0-9\'-,]', site_names)
+        matches = re.findall(r'[^A-Za-z0-9-_,]', site_names)
         if matches:
             error = '"{site_names}" contains invalid characters '\
                     '{matches}'.format(site_names=escape(site_names), matches=list({str(x) for x in matches}))
@@ -70,7 +72,7 @@ class FilteredBvcForm(forms.Form):
     def clean_filter_dept_names(self):
         filter_dept_names = self.cleaned_data['filter_dept_names']
         for dept_name in filter_dept_names:
-            matches = re.findall(r'[^A-Za-z0-9 \'-]', dept_name)
+            matches = re.findall(r'[^A-Za-z0-9-_]', dept_name)
             if matches:
                 error = '"{dept_name}" contains invalid characters '\
                         '{matches}'.format(dept_name=escape(dept_name), matches=list({str(x) for x in matches}))
@@ -80,7 +82,7 @@ class FilteredBvcForm(forms.Form):
     def clean_filter_site_names(self):
         filter_site_names = self.cleaned_data['filter_site_names']
         for site_name in filter_site_names:
-            matches = re.findall(r'[^A-Za-z0-9 \'-]', site_name)
+            matches = re.findall(r'[^A-Za-z0-9-_]', site_name)
             if matches:
                 error = '"{site_name}" contains invalid characters '\
                         '{matches}'.format(site_name=escape(site_name), matches=list({str(x) for x in matches}))
@@ -90,7 +92,7 @@ class FilteredBvcForm(forms.Form):
     def clean_filter_region_names(self):
         filter_region_names = self.cleaned_data['filter_region_names']
         for region_name in filter_region_names:
-            matches = re.findall(r'[^A-Za-z0-9 \'-]', region_name)
+            matches = re.findall(r'[^A-Za-z0-9-_]', region_name)
             if matches:
                 error = '"{region_name}" contains invalid characters '\
                     '{matches}'.format(region_name=escape(region_name), matches=list({str(x) for x in matches}))
@@ -119,7 +121,7 @@ class AddTeamForm(forms.ModelForm):
 
     def clean_team_name(self):
         team_name = self.cleaned_data['team_name']
-        matches = re.findall(r'[^A-Za-z0-9 \'-]', team_name)
+        matches = re.findall(r'[^A-Za-z0-9-_ ]', team_name)
         if matches:
             error = '"{team_name}" contains invalid characters '\
                     '{matches}'.format(team_name=escape(team_name), matches=list({str(x) for x in matches}))
@@ -128,7 +130,7 @@ class AddTeamForm(forms.ModelForm):
 
     def clean_dept_name(self):
         dept_name = self.cleaned_data['dept_name']
-        matches = re.findall(r'[^A-Za-z0-9 \'-]', dept_name)
+        matches = re.findall(r'[^A-Za-z0-9-_]', dept_name)
         if matches:
             error = '"{dept_name}" contains invalid characters '\
                     '{matches}'.format(dept_name=escape(dept_name), matches=list({str(x) for x in matches}))
@@ -137,7 +139,7 @@ class AddTeamForm(forms.ModelForm):
 
     def clean_site_name(self):
         site_name = self.cleaned_data['site_name']
-        matches = re.findall(r'[^A-Za-z0-9 \'-]', site_name)
+        matches = re.findall(r'[^A-Za-z0-9-_]', site_name)
         if matches:
             error = '"{site_name}" contains invalid characters '\
                     '{matches}'.format(site_name=escape(site_name), matches=list({str(x) for x in matches}))
@@ -146,7 +148,7 @@ class AddTeamForm(forms.ModelForm):
 
     def clean_region_name(self):
         region_name = self.cleaned_data['region_name']
-        matches = re.findall(r'[^A-Za-z0-9 \'-]', region_name)
+        matches = re.findall(r'[^A-Za-z0-9-_]', region_name)
         if matches:
             error = '"{region_name}" contains invalid characters '\
                     '{matches}'.format(region_name=escape(region_name), matches=list({str(x) for x in matches}))
@@ -159,8 +161,8 @@ class SurveyResponseForm(forms.ModelForm):
         fields = ['score', 'word']
 
     score = forms.CharField(label='')
-    word = forms.CharField(label='')
-    
+    word = forms.CharField(widget=forms.TextInput(attrs={'autocomplete': 'off'}), label='')
+
     def __init__(self, *args, **kwargs):
         self.max_word_count = kwargs.pop('max_word_count')
         super(SurveyResponseForm, self).__init__(*args, **kwargs)
@@ -170,7 +172,7 @@ class SurveyResponseForm(forms.ModelForm):
         score = self.cleaned_data['score']
         if not score.isdigit():
             raise forms.ValidationError('Temperature %s may contain numbers only' % score)
-        if int(score) < 1:
+        if int(score) < 0:
             raise forms.ValidationError('Temperature %s is too low' % score)
         if int(score) > 10:
             raise forms.ValidationError('Temperature %s is too high' % score)
@@ -178,10 +180,9 @@ class SurveyResponseForm(forms.ModelForm):
 
     def clean_word(self):
         word = self.cleaned_data['word']
-        matches = re.findall(r'[^A-Za-z0-9 \'-]', word)
+        matches = re.findall(r'[^A-Za-z0-9-_][\x80-\xFF]', word)
         if matches:
-            error = '"{word}" contains invalid characters '\
-                    '{matches}'.format(word=escape(word), matches=list({str(x) for x in matches}))
+            error = u'"{word}" contains invalid characters {matches}'.format(word=escape(word), matches=list({six.text_type(x) for x in matches}))  
             raise forms.ValidationError(error)
         
         word_count = len(word.split())
@@ -224,7 +225,7 @@ class SurveySettingsForm(forms.ModelForm):
 
     def clean_dept_names(self):
         dept_names = self.cleaned_data['dept_names']
-        matches = re.findall(r'[^A-Za-z0-9\'-,]', dept_names)
+        matches = re.findall(r'[^A-Za-z0-9-_,]', dept_names)
         if matches:
             error = '"{dept_names}" contains invalid characters '\
                 '{matches}'.format(dept_names=escape(dept_names), matches=list({str(x) for x in matches}))
@@ -233,7 +234,7 @@ class SurveySettingsForm(forms.ModelForm):
 
     def clean_region_names(self):
         region_names = self.cleaned_data['region_names']
-        matches = re.findall(r'[^A-Za-z0-9\'-,]', region_names)
+        matches = re.findall(r'[^A-Za-z0-9-_,]', region_names)
         if matches:
             error = '"{region_names}" contains invalid characters '\
                 '{matches}'.format(regions_names=escape(region_names), matches=list({str(x) for x in matches}))
@@ -242,7 +243,7 @@ class SurveySettingsForm(forms.ModelForm):
 
     def clean_site_names(self):
         site_names = self.cleaned_data['site_names']
-        matches = re.findall(r'[^A-Za-z0-9\'-,]', site_names)
+        matches = re.findall(r'[^A-Za-z0-9-_,]', site_names)
         if matches:
             error = '"{site_names}" contains invalid characters '\
                 '{matches}'.format(site_names=escape(site_names), matches=list({str(x) for x in matches}))
@@ -251,7 +252,7 @@ class SurveySettingsForm(forms.ModelForm):
 
     def clean_default_tz(self):
         default_tz = self.cleaned_data['default_tz']
-        matches = re.findall(r'[^A-Za-z0-9\'-/,]', default_tz)
+        matches = re.findall(r'[^A-Za-z0-9-_/+]', default_tz)
         if matches:
             error = '"{default_tz}" contains invalid characters '\
                 '{matches}'.format(default_tz=escape(default_tz), matches=list({str(x) for x in matches}))
