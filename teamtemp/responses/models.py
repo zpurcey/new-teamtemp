@@ -1,8 +1,9 @@
+from __future__ import absolute_import
 from django.db import models
 
 class WordCloudImage(models.Model):
     creation_date = models.DateField()
-    word_list = models.CharField(max_length=5000)
+    word_list = models.CharField(max_length=25000)
     image_url = models.CharField(max_length=255)
 
 class User(models.Model):
@@ -12,7 +13,7 @@ class User(models.Model):
 class TeamTemperature(models.Model):
     id = models.CharField(max_length=8, primary_key=True)
     creation_date = models.DateField()
-    creator = models.ForeignKey(User)
+    creator = models.ForeignKey(User, on_delete=models.CASCADE)
     password = models.CharField(max_length=256)
     archive_schedule = models.IntegerField(default=0)
     archive_date = models.DateTimeField(null=True)
@@ -68,8 +69,8 @@ class TeamTemperature(models.Model):
 
 
 class TemperatureResponse(models.Model):
-    request = models.ForeignKey(TeamTemperature)
-    responder = models.ForeignKey(User)
+    request = models.ForeignKey(TeamTemperature, on_delete=models.CASCADE)
+    responder = models.ForeignKey(User, on_delete=models.CASCADE)
     score = models.IntegerField()
     word = models.CharField(max_length=32)
     team_name = models.CharField(max_length=64, null=True)
@@ -85,9 +86,9 @@ class TemperatureResponse(models.Model):
                                          self.archive_date)
 
 class TeamResponseHistory(models.Model):
-    request = models.ForeignKey(TeamTemperature)
+    request = models.ForeignKey(TeamTemperature, on_delete=models.CASCADE)
     average_score = models.DecimalField(decimal_places=5, max_digits=10)
-    word_list = models.CharField(max_length=5000)
+    word_list = models.CharField(max_length=25000)
     responder_count = models.IntegerField()
     team_name = models.CharField(max_length=64, null=True)
     archive_date = models.DateTimeField()
@@ -99,7 +100,7 @@ class TeamResponseHistory(models.Model):
                                          self.team_name, self.archive_date)
 
 class Teams(models.Model):
-    request = models.ForeignKey(TeamTemperature)
+    request = models.ForeignKey(TeamTemperature, on_delete=models.CASCADE)
     team_name = models.CharField(max_length=64, null=True)
     dept_name = models.CharField(max_length=64, null=True)
     site_name = models.CharField(max_length=64, null=True)

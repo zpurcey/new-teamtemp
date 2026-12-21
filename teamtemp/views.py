@@ -1,27 +1,40 @@
+from __future__ import absolute_import
+from __future__ import print_function
 from django.shortcuts import render, HttpResponseRedirect, get_object_or_404
-from django.core.urlresolvers import reverse
-from responses.forms import FilteredBvcForm, CreateSurveyForm, SurveyResponseForm, ResultsPasswordForm, ErrorBox, AddTeamForm, SurveySettingsForm
-from responses.models import User, TeamTemperature, TemperatureResponse, TeamResponseHistory, Teams, WordCloudImage
+from django.db import transaction
+from django.db.models import Q
+#from django.core.urlresolvers import reverse
+from django.urls import reverse
+from .responses.forms import FilteredBvcForm, CreateSurveyForm, SurveyResponseForm, ResultsPasswordForm, ErrorBox, AddTeamForm, SurveySettingsForm
+from .responses.models import User, TeamTemperature, TemperatureResponse, TeamResponseHistory, Teams, WordCloudImage
 from django.contrib.auth.hashers import check_password, make_password
+from django.contrib import messages
 from datetime import datetime
 from pytz import timezone
 import pytz
 from django.utils import timezone
 from datetime import timedelta
 from teamtemp import utils, responses
-from django.utils import simplejson as json
+#from django.utils import simplejson as json
+import json
 from django.core.serializers.json import DjangoJSONEncoder
 import gviz_api
 from django.http import HttpResponse
 from django.http import Http404
-import unirest as Unirest
+from django.views.decorators.clickjacking import xframe_options_exempt
+from django.views.decorators.cache import never_cache
+#import unirest as Unirest
+import requests
 import os
-from urlparse import urlparse
+from six.moves.urllib.parse import urlparse
 import errno
-import urllib
+import six.moves.urllib.request, six.moves.urllib.parse, six.moves.urllib.error
 from django.conf import settings
 import sys
+import csv
+from six.moves import range
 
+@never_cache
 def home(request, survey_type = 'TEAMTEMP'):
     timezone.activate(pytz.timezone('UTC'))
     if request.method == 'POST':
@@ -29,6 +42,9 @@ def home(request, survey_type = 'TEAMTEMP'):
         if form.is_valid():
             csf = form.cleaned_data
             form_id = utils.random_string(8)
+            while TeamTemperature.objects.filter(id=form_id).exists():
+                form_id = utils.random_string(8)
+
             userid = responses.get_or_create_userid(request)
             user, created = User.objects.get_or_create(id=userid)
             # TODO check that id is unique!
@@ -54,6 +70,9 @@ def home(request, survey_type = 'TEAMTEMP'):
     return render(request, 'index.html', {'form': form, 'survey_type': survey_type})
 
 def authenticated_user(request, survey_id):
+    if request.session.get('is_admin_' + survey_id, False):
+        return True
+
     survey = get_object_or_404(TeamTemperature, pk=survey_id)
     
     #Retrieve User Token - if user does not exist return false
@@ -75,6 +94,8 @@ def set(request, survey_id):
 
     if not authenticated_user(request, survey_id):
         return HttpResponseRedirect('/admin/%s' % survey_id)
+
+    send_email_reminder()
 
     survey = get_object_or_404(TeamTemperature, pk=survey_id)
     survey_teams = survey.teams_set.all()
@@ -107,10 +128,10 @@ def set(request, survey_id):
 
             if srf['current_team_name'] != '':
                 rows_changed = change_team_name(srf['current_team_name'].replace(" ", "_"), srf['new_team_name'].replace(" ", "_"), survey.id)
-                print >>sys.stderr,"Team Name Updated: " + " " + str(rows_changed) + " From: " + srf['current_team_name'] + " To: " +srf['new_team_name']
+                print("Team Name Updated: " + " " + str(rows_changed) + " From: " + srf['current_team_name'] + " To: " +srf['new_team_name'], file=sys.stderr)
             if srf['censored_word'] != '':
                 rows_changed = censor_word(srf['censored_word'], survey.id)
-                print >>sys.stderr,"Word removed: " + " " + str(rows_changed) + " word removed: " + srf['censored_word']
+                print("Word removed: " + " " + str(rows_changed) + " word removed: " + srf['censored_word'], file=sys.stderr)
                 thanks = thanks + "Word removed: " + str(rows_changed) + " responses updated. "
 
             survey_settings = TeamTemperature(id = survey.id,
@@ -181,6 +202,7 @@ def change_team_name(team_name, new_team_name, survey_id):
 
     return num_rows
 
+@never_cache
 def submit(request, survey_id, team_name=''):
     userid = responses.get_or_create_userid(request)
     user, created = User.objects.get_or_create(id=userid)
@@ -190,39 +212,64 @@ def submit(request, survey_id, team_name=''):
         team = get_object_or_404(Teams, request_id = survey_id,team_name=team_name)
 
     thanks = ""
+    response_id = None
     if request.method == 'POST':
         form = SurveyResponseForm(request.POST, error_class=ErrorBox,max_word_count=survey.max_word_count)
-        response_id = request.POST.get('id', None)
         if form.is_valid():
             srf = form.cleaned_data
-            # TODO check that id is unique!
-            response = TemperatureResponse(id = response_id,
-                                           request = survey,
-                                           score = srf['score'],
-                                           word = srf['word'],
-                                           responder = user,
-                                           team_name = team_name,
-                                           response_date = timezone.now())
-            response.save()
-            response_id = response.id
-            form = SurveyResponseForm(instance=response,max_word_count=survey.max_word_count)
-            thanks = "Thank you for submitting your answers. You can " \
-                     "amend them now or later using this browser only if you need to."
+            now = timezone.now()
+            with transaction.atomic():
+                # Serialize concurrent submits from the same browser session so
+                # double-clicks cannot insert duplicate unarchived responses.
+                User.objects.select_for_update().get(pk=user.pk)
+                previous = (
+                    TemperatureResponse.objects.filter(
+                        request=survey_id,
+                        responder=user,
+                        team_name=team_name,
+                        archived=False,
+                    )
+                    .order_by('-response_date', '-id')
+                    .first()
+                )
+                if previous is not None:
+                    previous.score = srf['score']
+                    previous.word = srf['word']
+                    previous.response_date = now
+                    previous.save()
+                else:
+                    TemperatureResponse.objects.create(
+                        request=survey,
+                        score=srf['score'],
+                        word=srf['word'],
+                        responder=user,
+                        team_name=team_name,
+                        response_date=now,
+                    )
+            messages.info(
+                request,
+                "Thank you for submitting your answers. You can "
+                "amend them now or later using this browser only if you need to.",
+            )
+            return HttpResponseRedirect(request.path)
     else:
-        try: 
-            previous = TemperatureResponse.objects.get(request = survey_id, 
-                                                       responder = user,
-                                                       team_name = team_name,
-                                                       archived = False) 
+        previous = (
+            TemperatureResponse.objects.filter(
+                request=survey_id,
+                responder=user,
+                team_name=team_name,
+                archived=False,
+            )
+            .order_by('-response_date', '-id')
+            .first()
+        )
+        if previous is not None:
             response_id = previous.id
-        except TemperatureResponse.DoesNotExist:
-            previous = None
-            response_id = None
 
         form = SurveyResponseForm(instance=previous,max_word_count=survey.max_word_count)
 
     survey_type_title = 'Team Temperature'
-    temp_question_title = 'Temperature (1-10) (1 is very negative, 6 is OK, 10 is very positive):'
+    temp_question_title = 'Temperature (0-10) (0 is very negative, 6 is OK, 10 is very positive):'
     word_question_title = 'One word to describe how you are feeling:'
     numbers = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"]
     if survey.max_word_count > 1 and survey.max_word_count < 11:
@@ -266,7 +313,7 @@ def submit_(request, survey_id, team_name=''):
 
         else:
             raise Exception('Form Is Not Valid:',form)
-            print >>sys.stderr, "else"
+            print("else", file=sys.stderr)
     else:
         try: 
             previous = TemperatureResponse.objects.get(request = survey_id, 
@@ -281,7 +328,7 @@ def submit_(request, survey_id, team_name=''):
         form = SurveyResponseForm(instance=previous)
 
     survey_type_title = 'Team Temperature'
-    temp_question_title = 'Temperature (1-10) (1 is very negative, 6 is OK, 10 is very positive):'
+    temp_question_title = 'Temperature (0-10) (0 is very negative, 6 is OK, 10 is very positive):'
     word_question_title = 'One word to describe how you are feeling:'
     if survey.max_word_count > 1:
         word_question_title = str(survey.max_word_count) + ' words to describe how you are feeling:'
@@ -297,6 +344,7 @@ def submit_(request, survey_id, team_name=''):
                                          'team_name': team_name,'pretty_team_name': team_name.replace("_", " "),
                                          'id': survey_id})
 
+@never_cache
 def admin(request, survey_id, team_name=''):
     survey = get_object_or_404(TeamTemperature, pk=survey_id)
     timezone.activate(pytz.timezone(survey.default_tz or 'UTC'))
@@ -310,7 +358,8 @@ def admin(request, survey_id, team_name=''):
         form = ResultsPasswordForm(request.POST, error_class=ErrorBox)
         if form.is_valid():
             rpf = form.cleaned_data
-            password = rpf['password'].encode('utf-8')
+            #password = rpf['password'].encode('utf-8')
+            password = rpf['password']
     else: 
         try: 
             userid = request.session.get('userid', '__nothing__')
@@ -318,7 +367,7 @@ def admin(request, survey_id, team_name=''):
         except User.DoesNotExist:
             return render(request, 'password.html', {'form': ResultsPasswordForm()})
     if user and survey.creator.id == user.id or check_password(password, survey.password):
-        request.session['userid'] = survey.creator.id
+        request.session['is_admin_' + survey_id] = True
         teamtemp = TeamTemperature.objects.get(pk=survey_id)
         survey_type = teamtemp.survey_type
         if team_name != '':
@@ -352,11 +401,9 @@ def admin(request, survey_id, team_name=''):
         return render(request, 'password.html', {'form': ResultsPasswordForm()})
 
 def generate_wordcloud(word_list):
-
     word_cloud_key = os.environ.get('XMASHAPEKEY')
     if word_cloud_key != None:
         timeout = 25
-        Unirest.timeout(timeout)
         word_list = word_list.lower()
         fixed_asp = "FALSE"
         rotate = "FALSE"
@@ -364,22 +411,44 @@ def generate_wordcloud(word_list):
         if word_count < 20:
             fixed_asp = "TRUE"
             rotate = "TRUE"
-        print >>sys.stderr, str(timezone.now()) + " Start Word Cloud Generation: " + word_list
-        response = Unirest.post("https://www.teamtempapp.com/wordcloud/api/v1.0/generate_wc",
-                                headers={"Content-Type" : "application/json", "Word-Cloud-Key" : word_cloud_key},
-                                params=json.dumps({"textblock" : word_list, "height" : 500, "width" : 800, "s_fit" : "TRUE",
-                                                    "fixed_asp" : fixed_asp, "rotate" : rotate })
-                                )
-        print >>sys.stderr, str(timezone.now()) + " Finish Word Cloud Generation: " + word_list
-        if response.code == 200:
-            return save_url(response.body['url'], 'wordcloud_images')
+        print(str(timezone.now()) + " Start Word Cloud Generation: ", file=sys.stderr) #+ word_list
+        #url = "https://api.teamtempapp.com/wordcloud/api/v1.0/generate_wc"
+        url = "https://word-cloud-api.teamtempapp.com/wordcloud/api/v2.0/generate_wc"
+        headers={"Content-Type": "application/json", "Word-Cloud-Key": word_cloud_key}
+        #params={"textblock" : word_list, "height" : 500, "width" : 800, "s_fit" : "TRUE", "fixed_asp": fixed_asp, "rotate": rotate}
+        params={"textblock" : word_list, "height" : 500, "width" : 800, "google_colors" : True, "relative_scaling" : 1, "font_max" : 100, "rotate" : rotate}
+        print(url)
+        print(params)
+        try:
+            response = requests.post(url, headers=headers, json=params, timeout=timeout) 
+        except requests.exceptions.Timeout:
+            print("Request timed out")
+        
+        #Unirest.timeout(timeout)
+        #response = Unirest.post("https://api.teamtempapp.com/wordcloud/api/v1.0/generate_wc",
+        #                        headers={"Content-Type" : "application/json", "Word-Cloud-Key" : word_cloud_key},
+        #                        params=json.dumps({"textblock" : word_list, "height" : 500, "width" : 800, "s_fit" : "TRUE",
+        #                                            "fixed_asp" : fixed_asp, "rotate" : rotate })
+        #                        )
+        
+        print(str(timezone.now()) + " Finish Word Cloud Generation: ", file=sys.stderr) #+ word_list
+        try:
+            response
+        except NameError:
+            return None
+        print(response.status_code) 
+        print(response.text)
+        response_data = response.json()
+        if response.status_code == 200:
+            return save_url(response_data['url'], 'wordcloud_images')
+            #return save_url(response.body['url'], 'wordcloud_images')
     return None
 
 
 def require_dir(path):
     try:
         os.makedirs(path)
-    except OSError, exc:
+    except OSError as  exc:
         if exc.errno != errno.EEXIST:
             raise
 
@@ -395,10 +464,71 @@ def save_url(url, directory):
     filename = os.path.join(directory, image_name)
 
     if not os.path.exists(filename):
-        urllib.urlretrieve(url, filename)
-       #TODO if error return None
+        try:
+            six.moves.urllib.request.urlretrieve(url, filename)
+        except Exception:
+            return None
 
     return return_url
+
+def send_email_reminder():
+    p = os.popen('msmtp -t', 'w')
+    p.write('To: user@example.com\nSubject: testing3\n\n')
+    p.close()
+
+def _archive_survey(survey, arch_date):
+    # Serialize concurrent manual/scheduled archives for the same survey.
+    survey = TeamTemperature.objects.select_for_update().get(pk=survey.id)
+    data = {'archived': True, 'archive_date': arch_date}
+    unarchived = survey.temperatureresponse_set.filter(archived=False)
+
+    # Normalize NULL team_name to '' so TeamResponseHistory never persists
+    # NULL team names (which would break /bvc/ chart labels) and NULL/'' share
+    # a single bucket without duplicate columns.
+    raw_teams = list(unarchived.values_list('team_name', flat=True).distinct())
+    buckets = []
+    seen = {}
+    for raw_name in raw_teams:
+        normalized = '' if raw_name is None else raw_name
+        if normalized not in seen:
+            seen[normalized] = True
+            buckets.append(normalized)
+
+    average_total = 0
+    average_count = 0
+    average_responder_total = 0
+
+    for normalized_name in buckets:
+        if normalized_name == '':
+            qs = unarchived.filter(Q(team_name__isnull=True) | Q(team_name=''))
+        else:
+            qs = unarchived.filter(team_name=normalized_name)
+        team_stats = survey._stats_for(qs)
+        if team_stats['average']['score__avg'] is None:
+            continue
+        summary_word_list = ''.join(word['word'] + ' ' for word in team_stats['words'])
+        TeamResponseHistory(
+            request=survey,
+            average_score=team_stats['average']['score__avg'],
+            word_list=summary_word_list,
+            responder_count=team_stats['count'],
+            team_name=normalized_name,
+            archive_date=arch_date,
+        ).save()
+        average_total = average_total + team_stats['average']['score__avg']
+        average_count = average_count + 1
+        average_responder_total = average_responder_total + team_stats['count']
+        qs.update(**data)
+
+    if average_count > 0:
+        TeamResponseHistory(
+            request=survey,
+            average_score=average_total / average_count,
+            word_list='',
+            responder_count=average_responder_total,
+            team_name='Average',
+            archive_date=arch_date,
+        ).save()
 
 def reset(request, survey_id):
     survey = get_object_or_404(TeamTemperature, pk=survey_id)
@@ -408,33 +538,46 @@ def reset(request, survey_id):
     if not authenticated_user(request, survey_id):
         return HttpResponseRedirect('/admin/%s' % survey_id)
 
-    teamtemp = TeamTemperature.objects.get(pk=survey_id)
-
-    #Save Survey Summary for all survey teams
     arch_date = timezone.now()
-    data = {'archived': True, 'archive_date': timezone.now()}
-    teams = teamtemp.temperatureresponse_set.filter(archived = False).values('team_name').distinct()
+    with transaction.atomic():
+        _archive_survey(survey, arch_date)
+        TeamTemperature.objects.filter(pk=survey.id).update(archive_date=arch_date)
 
-    for team in teams:
-        Summary = None
-        team_stats = None
-        summary_word_list = ""
-        team_stats = teamtemp.team_stats([team['team_name']])
-        for word in team_stats['words'] :
-            summary_word_list = summary_word_list + word['word'] + " "
-        Summary = TeamResponseHistory(request = survey,
-            average_score = team_stats['average']['score__avg'],
-            word_list = summary_word_list,
-            responder_count = team_stats['count'],
-            team_name = team['team_name'],
-            archive_date = arch_date)
-        Summary.save()
-
-        TemperatureResponse.objects.filter(request = survey_id, team_name = team['team_name'], archived = False).update(**data)
-
-    print >>sys.stderr,"Archiving: " + " " + teamtemp.id + " at " + str(nowstamp)
+    print("Archiving: " + " " + survey.id + " at " + str(arch_date), file=sys.stderr)
 
     return HttpResponseRedirect('/admin/%s' % survey_id)
+
+def export(request, survey_id):
+    if not authenticated_user(request, survey_id):
+        return HttpResponseRedirect('/admin/%s' % survey_id)
+        
+    values = TeamResponseHistory.objects.filter(request = survey_id).values()
+    return export_qs_to_csv(qs = values)
+    
+def export_qs_to_csv(model_class = None, qs = None, field_names = None):
+    if model_class and not qs:
+        qs = model_class.objects.all()
+    if qs and not model_class:
+        model_class = qs.model
+
+    meta = model_class._meta
+    if not field_names:
+        field_names = [field.name for field in meta.fields]
+
+    response = HttpResponse(content_type='text/csv')
+    response['Content-Disposition'] = 'attachment; filename={}.csv'.format(meta)
+    writer = csv.writer(response)
+
+    writer.writerow(field_names)
+    for obj in qs:
+        # response_date = obj.response_date
+        # row = writer.writerow([obj])
+        # obj_tuple = tuple(obj.items())
+        # test1 = obj_tuple.response_date
+        test2 = obj.get('archive_date')
+        row = writer.writerow([obj.get(field) for field in field_names])
+
+    return response
 
 def cron(request, pin):
 
@@ -450,79 +593,33 @@ def cron(request, pin):
 
 def auto_archive_surveys(request):
     timezone.activate(pytz.timezone('UTC'))
-    print >>sys.stderr,"auto_archive_surveys: Start at " + str(timezone.localtime(timezone.now())) + " UTC"
+    print("auto_archive_surveys: Start at " + str(timezone.localtime(timezone.now())) + " UTC", file=sys.stderr)
 
     teamtemps = TeamTemperature.objects.filter(archive_schedule__gt=0)
     nowstamp = timezone.now()
     data = {'archive_date': nowstamp}
 
     for teamtemp in teamtemps:
-        print >>sys.stderr,"auto_archive_surveys: Survey " + teamtemp.id
-        print >>sys.stderr,"auto_archive_surveys: Comparing " + str(timezone.localtime(timezone.now()).date()) + " >= " + str(timezone.localtime( teamtemp.archive_date + timedelta(days=teamtemp.archive_schedule) ).date())
-        print >>sys.stderr,"auto_archive_surveys: Comparing " + str(timezone.localtime(timezone.now())) + " >= " + str(timezone.localtime( teamtemp.archive_date + timedelta(days=teamtemp.archive_schedule) ))
-        print >>sys.stderr,"auto_archive_surveys: Comparison returns: " + str( timezone.localtime(timezone.now()).date() >= timezone.localtime( teamtemp.archive_date + timedelta(days=teamtemp.archive_schedule) ).date() )
+        print("auto_archive_surveys: Survey " + teamtemp.id, file=sys.stderr)
+        if teamtemp.archive_date is not None:
+            print("auto_archive_surveys: Comparing " + str(timezone.localtime(timezone.now()).date()) + " >= " + str(timezone.localtime( teamtemp.archive_date + timedelta(days=teamtemp.archive_schedule) ).date()), file=sys.stderr)
+            print("auto_archive_surveys: Comparing " + str(timezone.localtime(timezone.now())) + " >= " + str(timezone.localtime( teamtemp.archive_date + timedelta(days=teamtemp.archive_schedule) )), file=sys.stderr)
+            print("auto_archive_surveys: Comparison returns: " + str( timezone.localtime(timezone.now()).date() >= timezone.localtime( teamtemp.archive_date + timedelta(days=teamtemp.archive_schedule) ).date() ), file=sys.stderr)
 
         if teamtemp.archive_date is None or (timezone.localtime( timezone.now() ).date() >= (timezone.localtime( teamtemp.archive_date + timedelta(days=teamtemp.archive_schedule) ).date() ) ):
             scheduled_archive(request, teamtemp.id)
             TeamTemperature.objects.filter(pk=teamtemp.id).update(**data)
-            print >>sys.stderr,"Archiving: " + " " + teamtemp.id + " at " + str(nowstamp) + " UTC " + str(timezone.localtime(timezone.now())) + " UTC"
+            print("Archiving: " + " " + teamtemp.id + " at " + str(nowstamp) + " UTC " + str(timezone.localtime(timezone.now())) + " UTC", file=sys.stderr)
 
-    print >>sys.stderr,"auto_archive_surveys: Stop at " + str(timezone.localtime(timezone.now())) + " UTC"
+    print("auto_archive_surveys: Stop at " + str(timezone.localtime(timezone.now())) + " UTC", file=sys.stderr)
 
 
 def scheduled_archive(request, survey_id):
     survey = get_object_or_404(TeamTemperature, pk=survey_id)
     timezone.activate(pytz.timezone(survey.default_tz or 'UTC'))
-    
-    teamtemp = TeamTemperature.objects.get(pk=survey_id)
-    
-    #Save Survey Summary for all survey teams
     arch_date = timezone.now()
-    data = {'archived': True, 'archive_date': timezone.now()}
-    teams = teamtemp.temperatureresponse_set.filter(archived = False).values('team_name').distinct()
-    average_total = 0
-    average_count = 0
-    average_responder_total = 0
-    
-    for team in teams:
-        Summary = None
-        team_stats = None
-        summary_word_list = ""
-        team_stats = teamtemp.team_stats([team['team_name']])
-        for word in team_stats['words'] :
-            summary_word_list = summary_word_list + word['word'] + " "
-        Summary = TeamResponseHistory(request = survey,
-                                      average_score = team_stats['average']['score__avg'],
-                                      word_list = summary_word_list,
-                                      responder_count = team_stats['count'],
-                                      team_name = team['team_name'],
-                                      archive_date = arch_date)
-        Summary.save()
-        average_total = average_total + team_stats['average']['score__avg']
-        average_count = average_count + 1
-        average_responder_total = average_responder_total + team_stats['count']
-    
-        TemperatureResponse.objects.filter(request = survey_id, team_name = team['team_name'], archived = False).update(**data)
-
-    #Save Survey Summary as AGREGATE AVERAGE for all teams
-    data = {'archived': True, 'archive_date': timezone.now()}
-    teams = teamtemp.temperatureresponse_set.filter(archived = False).values('team_name').distinct()
-    Summary = None
-    team_stats = None
-    summary_word_list = ""
-    team_stats = teamtemp.stats()
-
-    if average_count > 0:
-        Summary = TeamResponseHistory(request = survey,
-                                  average_score = average_total/float(average_count),
-                                  word_list = summary_word_list,
-                                  responder_count = average_responder_total,
-                                  team_name = 'Average',
-                                  archive_date = arch_date)
-
-    if Summary:
-        Summary.save()
-
+    with transaction.atomic():
+        _archive_survey(survey, arch_date)
     return
 
 def filter(request,survey_id):
@@ -583,7 +680,7 @@ def team(request, survey_id, team_name=''):
             region_name = csf['region_name']
             site_name = csf['site_name']
             team_found = survey.teams_set.filter(team_name = team_name).count()
-            print >>sys.stderr,"team_found: " + str(team_found)
+            print("team_found: " + str(team_found), file=sys.stderr)
             if team_found == 0 and not team:
                 team_details = Teams(id = None,
                                      request = survey,
@@ -599,10 +696,15 @@ def team(request, survey_id, team_name=''):
                                      dept_name = dept_name,
                                      region_name = region_name,
                                      site_name = site_name)
+            else:
+                messages.error(request, 'Invalid Team Name - already exists?')
+                return render(request, 'team.html', {'form': form, 'survey_type': survey_type})
             team_details.save()
             return HttpResponseRedirect('/admin/%s' % survey_id)
         else:
-            raise Exception('Form Is Not Valid:',form)
+            form = AddTeamForm(request.POST, dept_names_list=dept_names_list, region_names_list=region_names_list, site_names_list=site_names_list)
+            #raise Exception('Form Is Not Valid:',form)
+            return render(request, 'team.html', {'form': form, 'survey_type': survey_type})
     else:
         if team_name != '':
             try:
@@ -636,11 +738,16 @@ def populate_chart_data_structures(survey_type_title, teams, team_history, tz='U
     history_chart_schema = {"archive_date": ("datetime", "Archive_Date")}
     history_chart_columns = ('archive_date',)
     average_index = None
+    seen_teams = {}
     for team in teams:
-        if team['team_name'] != 'Average':
-            history_chart_schema.update({team['team_name'] :  ("number",team['team_name'].replace("_", " "))})
-            history_chart_columns = history_chart_columns + (team['team_name'],)
-            team_index += 1
+        raw_name = team['team_name']
+        if raw_name != 'Average':
+            col_name = '' if raw_name is None else raw_name
+            if col_name not in seen_teams:
+                seen_teams[col_name] = True
+                history_chart_schema.update({col_name :  ("number",col_name.replace("_", " "))})
+                history_chart_columns = history_chart_columns + (col_name,)
+                team_index += 1
     
     #Add average heading if not already added for adhoc filtering
     #if team_index > 1:
@@ -675,12 +782,13 @@ def populate_chart_data_structures(survey_type_title, teams, team_history, tz='U
             num_scores = num_scores + 1
             responder_sum = responder_sum + survey_summary.responder_count
 
-            row[survey_summary.team_name] = (float(survey_summary.average_score), str("%.2f" % float(survey_summary.average_score)) + " (" + str(survey_summary.responder_count) + " Responses)")
+            col_name = '' if survey_summary.team_name is None else survey_summary.team_name
+            row[col_name] = (float(survey_summary.average_score), str("%.2f" % float(survey_summary.average_score)) + " (" + str(survey_summary.responder_count) + " Responses)")
     
-    average_score = score_sum / num_scores
-    row['Average'] = (float(average_score), str("%.2f" % float(average_score)) + " (" + str(responder_sum) + " Responses)")
-
-    history_chart_data.append(row)
+    if row is not None and num_scores > 0:
+        average_score = score_sum / num_scores
+        row['Average'] = (float(average_score), str("%.2f" % float(average_score)) + " (" + str(responder_sum) + " Responses)")
+        history_chart_data.append(row)
     
     # Loading it into gviz_api.DataTable
     history_chart_table = gviz_api.DataTable(history_chart_schema)
@@ -907,17 +1015,22 @@ def calc_multi_iteration_average(team_name, survey, num_iterations=2,tz='UTC'):
     
     return None
 
+@never_cache
 def bvc(request, survey_id, team_name='', archive_id='', num_iterations='0', add_survey_ids=None,
         region_names='', site_names='', dept_names=''):
 
-    survey_ids = request.REQUEST.get('add_survey_ids',add_survey_ids)
-
+    print("Entering BVC", sys.stderr) 
+    survey_ids = request.POST.get('add_survey_ids',add_survey_ids)
+    print("survey_ids retrieved/n", sys.stderr) 
+    
     survey_id_list = [survey_id]
     if survey_ids:
         survey_id_list = survey_id_list + survey_ids.split(',')
-    
+    print("survey_id_list populated", sys.stderr) 
     survey = get_object_or_404(TeamTemperature, pk=survey_id)
+    print("object retrieved", sys.stderr)
     timezone.activate(pytz.timezone(survey.default_tz or 'UTC'))
+    print("timezone activated", sys.stderr)
 
     json_history_chart_table = None
     historical_options = {}
@@ -984,7 +1097,7 @@ def bvc(request, survey_id, team_name='', archive_id='', num_iterations='0', add
             csf = form.cleaned_data
             if len(all_dept_names) > len(csf['filter_dept_names']) or len(all_region_names) > len(csf['filter_region_names']) or len(all_site_names) > len(csf['filter_site_names']):
                 filter_this_bvc = True
-            print >>sys.stderr,"len(all_dept_names)",len(all_dept_names),"len(csf['filter_dept_names']",len(csf['filter_dept_names'])
+            print("len(all_dept_names)",len(all_dept_names),"len(csf['filter_dept_names']",len(csf['filter_dept_names']), file=sys.stderr)
             for filter_dept_name in csf['filter_dept_names']:
                 filter_dept_names = filter_dept_names + filter_dept_name + ','
 
@@ -993,7 +1106,7 @@ def bvc(request, survey_id, team_name='', archive_id='', num_iterations='0', add
 
             for filter_site_name in csf['filter_site_names']:
                 filter_site_names = filter_site_names + filter_site_name + ','
-            print >>sys.stderr,"Filter this bvc:",filter_this_bvc
+            print("Filter this bvc:",filter_this_bvc, file=sys.stderr)
             return HttpResponseRedirect('/bvc/%s/dept=%s/region=%s/site=%s' % (survey_id, filter_dept_names.rstrip(","), filter_region_names.rstrip(","), filter_site_names.rstrip(",")) )
         else:
             raise Exception('Form Is Not Valid:',form)

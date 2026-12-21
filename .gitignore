@@ -1,6 +1,11 @@
 venv
 staticfiles
-media
+/static
+/media
 mediafiles
+__pycache__/
 *.pyc
 .DS_Store
+.env
+app.yaml
+app.deploy.yaml
